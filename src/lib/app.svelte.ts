@@ -1,17 +1,22 @@
-// Application state (Svelte 5 runes): routing, content, study navigation,
-// the three study modes, settings and progress (local + Supabase sync).
+// Application state (Svelte 5 runes): password lock, library routing, study
+// navigation, the three study modes, and settings/progress synced to Supabase.
+//
+// Storage: progress and preferences live on the server and in memory only.
+// localStorage holds just two things: the session key (so the password isn't
+// asked for on every visit) and the active theme (so the page doesn't flash
+// the default colours before the server answers).
 import { Chess } from 'chess.js';
 import { SvelteSet } from 'svelte/reactivity';
-import type { Session } from '@supabase/supabase-js';
 import type { Lesson, Section } from './types.ts';
 import { compileLesson, mainChild, pathTo, findNode, mainline, walk, type Node } from './study.ts';
-import { loadContent, ContentError, usesLocalContent, type Outline } from './content.ts';
-import { supabase } from './supabase.ts';
+import { loadLibrary, usesLocalContent } from './content.ts';
+import * as api from './api.ts';
+import type { BookMeta } from './api.ts';
 import { PRESETS, applyTheme, normaliseTheme, type Theme } from './theme.ts';
 import { engine, type Evaluation } from './engine.ts';
 
 export type Mode = 'watch' | 'play' | 'explore';
-export type View = 'home' | 'study' | 'settings';
+export type View = 'library' | 'book' | 'study';
 
 export interface Prefs {
   themeId: string;
@@ -47,6 +52,8 @@ export interface SectionProgress {
   furthest: number;
   total: number;
   updated: number;
+  /** Where you left off (node path labels are unstable; use the main-line index). */
+  at?: number;
 }
 
 interface ExploreMove {
@@ -55,32 +62,24 @@ interface ExploreMove {
   lastMove: [string, string];
 }
 
-const LS_PREFS = 'king-jet:prefs';
-const LS_PROGRESS = 'king-jet:progress';
-
-function readLS<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
-  } catch {
-    return fallback;
-  }
-}
+const LS_THEME = 'king-jet:theme';
 
 class AppState {
-  // ----- session & content -----
-  session = $state<Session | null>(null);
-  authReady = $state(false);
+  // ----- lock & content -----
+  locked = $state(true);
+  booting = $state(true);
   loading = $state(false);
-  contentError = $state<{ message: string; kind: string } | null>(null);
-  outline = $state<Outline | null>(null);
-  lessons = $state<Lesson[]>([]);
+  error = $state<string | null>(null);
+  books = $state<BookMeta[]>([]);
+  lessonsByBook = $state<Record<string, Lesson[]>>({});
   private compiled = new Map<string, Map<string, Node>>();
 
   // ----- routing -----
-  view = $state<View>('home');
+  view = $state<View>('library');
+  bookId = $state<string | null>(null);
   lessonId = $state<string | null>(null);
   sectionId = $state<string | null>(null);
+  settingsOpen = $state(false);
 
   // ----- study -----
   nodeId = $state('root');
@@ -92,13 +91,22 @@ class AppState {
   evaluation = $state<Evaluation | null>(null);
   wrongFlash = $state<{ fen: string; lastMove: [string, string] } | null>(null);
 
-  // ----- settings & progress -----
-  prefs = $state<Prefs>(readLS(LS_PREFS, DEFAULT_PREFS));
-  progress = $state<Record<string, SectionProgress>>(readLS(LS_PROGRESS, {}));
-  syncState = $state<'local' | 'syncing' | 'synced' | 'error'>('local');
+  // ----- settings & progress (server-backed) -----
+  prefs = $state<Prefs>({ ...DEFAULT_PREFS });
+  progress = $state<Record<string, SectionProgress>>({});
+  syncState = $state<'idle' | 'saving' | 'saved' | 'offline'>('idle');
+  private dirtyPrefs = false;
+  private dirtySections = new Set<string>();
   private syncTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryDelay = 2000;
 
   // ===== derived =====
+  get book(): BookMeta | undefined {
+    return this.books.find((b) => b.id === this.bookId);
+  }
+  get lessons(): Lesson[] {
+    return (this.bookId && this.lessonsByBook[this.bookId]) || [];
+  }
   get lesson(): Lesson | undefined {
     return this.lessons.find((l) => l.id === this.lessonId);
   }
@@ -106,8 +114,8 @@ class AppState {
     return this.lesson?.sections.find((s) => s.id === this.sectionId);
   }
   get root(): Node | undefined {
-    if (!this.lessonId || !this.sectionId) return undefined;
-    return this.compiled.get(this.lessonId)?.get(this.sectionId);
+    if (!this.bookId || !this.lessonId || !this.sectionId) return undefined;
+    return this.compiled.get(`${this.bookId}/${this.lessonId}`)?.get(this.sectionId);
   }
   get node(): Node | undefined {
     const root = this.root;
@@ -132,7 +140,6 @@ class AppState {
   get allThemes(): Theme[] {
     return [...PRESETS, ...this.prefs.customThemes];
   }
-  /** Position shown on the board. */
   get boardFen(): string {
     if (this.wrongFlash) return this.wrongFlash.fen;
     if (this.mode === 'explore' && this.explore) return this.explore.moves.at(-1)?.fen ?? this.explore.base;
@@ -143,14 +150,12 @@ class AppState {
     if (this.mode === 'explore' && this.explore?.moves.length) return this.explore.moves.at(-1)!.lastMove;
     return this.node?.lastMove;
   }
-  /** Whether the board accepts moves right now, and for which colour. */
-  get movableColor(): 'white' | 'black' | 'both' | null {
+  get movableColor(): 'white' | 'black' | null {
     const n = this.node;
     if (!n || n.staticPos) return null;
     if (this.mode === 'explore') {
-      const turn = this.boardFen.split(' ')[1];
       if (this.explore?.thinking) return null;
-      return turn === 'w' ? 'white' : 'black';
+      return this.boardFen.split(' ')[1] === 'w' ? 'white' : 'black';
     }
     if (this.mode === 'play' && this.awaitingUserMove) return this.userColor === 'w' ? 'white' : 'black';
     return null;
@@ -169,95 +174,119 @@ class AppState {
   get sectionList(): { lesson: Lesson; section: Section }[] {
     return this.lessons.flatMap((lesson) => lesson.sections.map((section) => ({ lesson, section })));
   }
+  key(sectionId: string, bookId = this.bookId): string {
+    return `${bookId}/${sectionId}`;
+  }
 
-  // ===== boot =====
+  // ===== boot & lock =====
   async init() {
-    applyTheme(this.theme);
-    window.addEventListener('hashchange', () => this.readHash());
-    if (usesLocalContent) {
-      this.authReady = true;
-      await this.load();
-    } else if (supabase) {
-      const { data } = await supabase.auth.getSession();
-      this.session = data.session;
-      this.authReady = true;
-      supabase.auth.onAuthStateChange((_e, s) => {
-        const had = !!this.session;
-        this.session = s;
-        if (s && !had) void this.afterLogin();
-        if (!s) {
-          this.lessons = [];
-          this.outline = null;
-        }
-      });
-      if (this.session) await this.afterLogin();
-    } else {
-      this.authReady = true;
-      this.contentError = { message: 'Supabase is not configured for this build.', kind: 'network' };
+    // Only the cached theme is read locally; everything else comes from the server.
+    try {
+      const cached = localStorage.getItem(LS_THEME);
+      applyTheme(cached ? normaliseTheme(JSON.parse(cached)) : PRESETS[0]);
+    } catch {
+      applyTheme(PRESETS[0]);
     }
+    // Clean up storage used by earlier versions.
+    ['king-jet:prefs', 'king-jet:progress'].forEach((k) => localStorage.removeItem(k));
+    for (const k of Object.keys(localStorage)) if (k.startsWith('king-jet-auth')) localStorage.removeItem(k);
+
+    window.addEventListener('hashchange', () => this.readHash());
+    window.addEventListener('pagehide', () => this.flush(true));
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.flush(true);
+    });
+
+    if (usesLocalContent || api.getToken()) {
+      this.locked = false;
+      await this.load();
+    }
+    this.booting = false;
     this.readHash();
   }
 
-  private async afterLogin() {
-    await Promise.all([this.load(), this.pullRemote()]);
+  async unlock(password: string): Promise<string | null> {
+    try {
+      const ok = await api.unlock(password);
+      if (!ok) return 'That password isn’t right.';
+    } catch (e) {
+      return (e as Error).message;
+    }
+    this.locked = false;
+    await this.load();
     this.readHash();
+    return null;
+  }
+
+  async lockSite() {
+    await this.flush();
+    await api.lock();
+    this.relock();
+  }
+
+  private relock() {
+    this.locked = true;
+    this.books = [];
+    this.lessonsByBook = {};
+    this.compiled.clear();
+    this.settingsOpen = false;
   }
 
   async load() {
     this.loading = true;
-    this.contentError = null;
+    this.error = null;
     try {
-      const c = await loadContent();
-      this.outline = c.outline;
-      this.lessons = c.lessons;
+      const [lib, state] = await Promise.all([
+        loadLibrary(),
+        usesLocalContent ? Promise.resolve(null) : api.getState(),
+      ]);
+      const byBook: Record<string, Lesson[]> = {};
       this.compiled.clear();
-      for (const l of c.lessons) this.compiled.set(l.id, compileLesson(l));
+      for (const { bookId, lesson } of lib.lessons) {
+        (byBook[bookId] ??= []).push(lesson);
+        this.compiled.set(`${bookId}/${lesson.id}`, compileLesson(lesson));
+      }
+      this.books = lib.books;
+      this.lessonsByBook = byBook;
+      if (state) {
+        this.prefs = { ...DEFAULT_PREFS, ...(state.prefs as Partial<Prefs>) };
+        this.progress = state.progress as Record<string, SectionProgress>;
+        this.applyPrefsTheme();
+        this.syncState = 'saved';
+      }
     } catch (e) {
-      this.contentError = e instanceof ContentError ? { message: e.message, kind: e.kind } : { message: String(e), kind: 'network' };
+      if (e instanceof api.LockedError) this.relock();
+      else this.error = (e as Error).message;
     } finally {
       this.loading = false;
     }
   }
 
-  async signIn(email: string, password: string) {
-    if (!supabase) return 'Supabase is not configured.';
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    return error?.message ?? null;
-  }
-  async signUp(email: string, password: string) {
-    if (!supabase) return 'Supabase is not configured.';
-    const { data, error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: { emailRedirectTo: location.href.split('#')[0] },
-    });
-    if (error) return error.message;
-    return data.session ? null : 'Check your inbox to confirm your email, then sign in.';
-  }
-  async signOut() {
-    await supabase?.auth.signOut();
-    location.hash = '#/';
-  }
-
   // ===== routing =====
   readHash() {
     const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-    if (parts[0] === 'settings') {
-      this.view = 'settings';
-      return;
-    }
-    if (parts[0] === 'l' && parts[1]) {
-      const lesson = this.lessons.find((l) => l.id === parts[1]);
-      if (!lesson) {
-        this.view = 'home';
+    if (parts[0] === 'b' && parts[1]) {
+      const book = this.books.find((b) => b.id === parts[1]);
+      if (!book) {
+        if (!this.loading && this.books.length) this.view = 'library';
         return;
       }
-      const section = lesson.sections.find((s) => s.id === parts[2]) ?? lesson.sections[0];
+      this.bookId = book.id;
+      if (!parts[2]) {
+        this.view = 'book';
+        return;
+      }
+      const lesson = this.lessons.find((l) => l.id === parts[2]);
+      if (!lesson) {
+        this.view = 'book';
+        return;
+      }
+      const section = lesson.sections.find((s) => s.id === parts[3]) ?? lesson.sections[0];
       if (this.lessonId !== lesson.id || this.sectionId !== section.id) this.openSection(lesson.id, section.id, false);
       this.view = 'study';
       return;
     }
-    this.view = 'home';
+    this.view = 'library';
   }
 
   go(hash: string) {
@@ -268,57 +297,77 @@ class AppState {
   openSection(lessonId: string, sectionId: string, push = true) {
     this.lessonId = lessonId;
     this.sectionId = sectionId;
-    this.nodeId = 'root';
     this.quiz = null;
     this.wrongFlash = null;
     this.explore = null;
     if (this.mode === 'explore') this.mode = 'watch';
     this.flipped = false;
-    if (push) this.go(`#/l/${lessonId}/${sectionId}`);
+    // Resume where you left off in this section.
+    const at = this.progress[this.key(sectionId)]?.at ?? 0;
+    const line = this.root ? mainline(this.root) : [];
+    this.nodeId = line[Math.min(at, line.length - 1)]?.id ?? 'root';
+    if (push) this.go(`#/b/${this.bookId}/${lessonId}/${sectionId}`);
     this.onPositionChanged();
   }
 
   // ===== navigation =====
+  /** Free navigation (Watch / What if). Your-move mode only moves through `continuePlay`. */
   goTo(node: Node | undefined) {
     if (!node) return;
+    if (this.mode === 'play' && !this.path.includes(node)) return;
+    this.jump(node);
+  }
+  private jump(node: Node) {
     this.nodeId = node.id;
     this.quiz = null;
     this.wrongFlash = null;
     this.onPositionChanged();
   }
+  get canNavigate(): boolean {
+    return this.mode === 'watch';
+  }
   forward() {
-    if (this.mode === 'explore') return;
+    if (!this.canNavigate) return;
     const next = this.next;
     if (!next) return;
-    if (this.mode === 'watch' && next.step.quiz && !this.revealed.has(next.id) && this.quiz?.nodeId !== next.id) {
+    if (next.step.quiz && !this.revealed.has(next.id) && this.quiz?.nodeId !== next.id) {
       // First press shows the question; the second reveals the answer.
       this.quiz = { nodeId: next.id, tries: 0, hints: 0, message: '', tone: 'info', reveal: false };
       return;
     }
     if (next.step.quiz) this.revealed.add(next.id);
-    this.goTo(next);
+    this.jump(next);
   }
   back() {
-    if (this.mode === 'explore' && this.explore) {
-      if (this.explore.moves.length) this.explore.moves = this.explore.moves.slice(0, -1);
-      this.onPositionChanged();
+    if (this.mode === 'explore') {
+      this.exploreUndo(1);
       return;
     }
-    if (this.quiz && this.mode === 'watch') {
+    if (!this.canNavigate) return;
+    if (this.quiz) {
       this.quiz = null;
       return;
     }
-    this.goTo(this.node?.parent ?? undefined);
+    if (this.node?.parent) this.jump(this.node.parent);
   }
   toStart() {
-    this.goTo(this.root);
+    if (this.canNavigate && this.root) this.jump(this.root);
   }
   toEnd() {
-    const root = this.root;
-    if (!root) return;
-    let n = this.node ?? root;
+    if (!this.canNavigate || !this.root) return;
+    let n = this.node ?? this.root;
     for (let c = mainChild(n); c; c = mainChild(c)) n = c;
-    this.goTo(n);
+    this.jump(n);
+  }
+  /** Your-move mode: play the next move that isn't yours to find. */
+  continuePlay() {
+    if (this.mode !== 'play' || this.awaitingUserMove) return;
+    const next = this.next;
+    if (next) this.jump(next);
+  }
+  /** Your-move mode: start the section over from the beginning. */
+  restartPlay() {
+    if (this.root) this.jump(this.root);
   }
   nextSection() {
     const list = this.sectionList;
@@ -350,23 +399,20 @@ class AppState {
 
   // ===== moves from the board =====
   onBoardMove(from: string, to: string) {
-    const fen = this.boardFen;
-    const chess = new Chess(fen);
-    let san: string;
+    const chess = new Chess(this.boardFen);
     let move;
     try {
       move = chess.move({ from, to, promotion: 'q' });
-      san = move.san;
     } catch {
       return;
     }
     if (this.mode === 'explore' && this.explore) {
-      this.explore.moves = [...this.explore.moves, { fen: chess.fen(), san, lastMove: [from, to] }];
+      this.explore.moves = [...this.explore.moves, { fen: chess.fen(), san: move.san, lastMove: [from, to] }];
       this.onPositionChanged();
       if (this.prefs.autoReply && !chess.isGameOver()) void this.engineReply();
       return;
     }
-    if (this.mode === 'play') this.checkAnswer(san, chess.fen(), [from, to]);
+    if (this.mode === 'play') this.checkAnswer(move.san, chess.fen(), [from, to]);
   }
 
   private checkAnswer(san: string, fenAfter: string, lastMove: [string, string]) {
@@ -378,11 +424,10 @@ class AppState {
     const prev = this.quiz?.nodeId === next.id ? this.quiz : { nodeId: next.id, tries: 0, hints: 0, message: '', tone: 'info' as const, reveal: false };
     if (accepted.includes(strip(san))) {
       this.markSolved(next);
-      this.goTo(next);
+      this.jump(next);
       this.quiz = { ...prev, nodeId: next.id, message: prev.tries === 0 ? 'Correct — that’s the book move!' : 'Got it!', tone: 'good' };
       return;
     }
-    // A wrong move: show it briefly, explain if the book discusses it, then reset.
     const side = n.children.find((c) => c.san && strip(c.san) === strip(san));
     const feedback = q?.feedback?.[san] ?? q?.feedback?.[strip(san)] ?? (side ? side.step.text ?? `The book looks at ${side.label} as a side line.` : null);
     const hints = q?.hints ?? [];
@@ -400,13 +445,13 @@ class AppState {
     const next = this.next;
     if (!next) return;
     this.revealed.add(next.id);
-    this.goTo(next);
+    this.jump(next);
     this.quiz = { nodeId: next.id, tries: 0, hints: 0, message: `The book move was ${next.label}.`, tone: 'info', reveal: false };
   }
   showHint() {
     const next = this.next;
-    const hints = next?.step.quiz?.hints ?? [];
     if (!next) return;
+    const hints = next.step.quiz?.hints ?? [];
     const cur = this.quiz?.nodeId === next.id ? this.quiz : { nodeId: next.id, tries: 0, hints: 0, message: '', tone: 'info' as const, reveal: false };
     const h = Math.min(cur.hints + 1, hints.length);
     this.quiz = { ...cur, hints: h, message: hints[h - 1] ? `Hint: ${hints[h - 1]}` : 'No more hints — try “Show me”.', tone: 'info', reveal: h >= hints.length };
@@ -416,7 +461,6 @@ class AppState {
   private evalToken = 0;
   onPositionChanged() {
     this.recordProgress();
-    const fen = this.boardFen;
     const node = this.node;
     const wanted = this.prefs.showEval || this.mode === 'explore';
     if (!wanted || !node || (node.staticPos && this.mode !== 'explore')) {
@@ -426,7 +470,7 @@ class AppState {
     }
     const token = ++this.evalToken;
     this.evaluation = null;
-    void engine.analyse(fen, this.prefs.engineDepth, (e) => {
+    void engine.analyse(this.boardFen, this.prefs.engineDepth, (e) => {
       if (token === this.evalToken) this.evaluation = e;
     });
   }
@@ -449,7 +493,7 @@ class AppState {
       this.explore.moves = [...this.explore.moves, { fen: chess.fen(), san: mv.san, lastMove: [mv.from, mv.to] }];
       this.onPositionChanged();
     } catch {
-      /* engine move did not apply: ignore */
+      /* engine move did not apply */
     }
   }
 
@@ -463,20 +507,23 @@ class AppState {
     this.explore.moves = [];
     this.onPositionChanged();
   }
-  /** Plays the engine's suggested move for the side to move. */
   async exploreEngineMove() {
     await this.engineReply();
   }
 
   // ===== progress =====
+  private touch(sectionId: string, p: SectionProgress) {
+    const k = this.key(sectionId);
+    this.progress = { ...this.progress, [k]: { ...p, updated: Date.now() } };
+    this.dirtySections.add(k);
+    this.queueSync();
+  }
+
   private markSolved(node: Node) {
     const sid = this.sectionId;
     if (!sid) return;
-    const p = this.progress[sid] ?? { done: false, solved: [], furthest: 0, total: 0, updated: 0 };
-    if (!p.solved.includes(node.label)) p.solved = [...p.solved, node.label];
-    p.updated = Date.now();
-    this.progress = { ...this.progress, [sid]: p };
-    this.saveProgress();
+    const p = this.progress[this.key(sid)] ?? { done: false, solved: [], furthest: 0, total: 0, updated: 0 };
+    if (!p.solved.includes(node.label)) this.touch(sid, { ...p, solved: [...p.solved, node.label] });
   }
 
   private recordProgress() {
@@ -484,62 +531,75 @@ class AppState {
     if (!sid || !root || !node) return;
     const line = mainline(root);
     const idx = line.indexOf(node);
-    const p = this.progress[sid] ?? { done: false, solved: [], furthest: 0, total: line.length, updated: 0 };
-    const isReview = this.section?.kind === 'review';
+    const p = this.progress[this.key(sid)] ?? { done: false, solved: [], furthest: 0, total: line.length, updated: 0 };
     const furthest = Math.max(p.furthest, idx);
-    const done = p.done || isReview || (idx >= 0 && idx === line.length - 1);
-    if (furthest === p.furthest && done === p.done && p.total === line.length) return;
-    this.progress = { ...this.progress, [sid]: { ...p, furthest, done, total: line.length, updated: Date.now() } };
-    this.saveProgress();
+    const done = p.done || this.section?.kind === 'review' || (idx >= 0 && idx === line.length - 1);
+    const at = idx >= 0 ? idx : p.at;
+    if (furthest === p.furthest && done === p.done && p.total === line.length && at === p.at) return;
+    this.touch(sid, { ...p, furthest, done, total: line.length, at });
   }
 
-  sectionPercent(sectionId: string): number {
-    const p = this.progress[sectionId];
+  sectionPercent(sectionId: string, bookId = this.bookId): number {
+    const p = this.progress[this.key(sectionId, bookId)];
     if (!p) return 0;
     if (p.done) return 100;
     return p.total > 1 ? Math.round((p.furthest / (p.total - 1)) * 100) : 0;
   }
-  lessonPercent(lesson: Lesson): number {
+  lessonPercent(lesson: Lesson, bookId = this.bookId): number {
     const ids = lesson.sections.map((s) => s.id);
-    return Math.round(ids.reduce((a, id) => a + this.sectionPercent(id), 0) / ids.length);
+    return Math.round(ids.reduce((a, id) => a + this.sectionPercent(id, bookId), 0) / ids.length);
   }
-  quizCount(sectionId: string, lessonId: string): { solved: number; total: number } {
-    const root = this.compiled.get(lessonId)?.get(sectionId);
-    let total = 0;
-    if (root) walk(root, (n) => { if (n.step.quiz && n.depth === 0) total++; });
-    return { solved: this.progress[sectionId]?.solved.length ?? 0, total };
+  bookPercent(bookId: string): number {
+    const ls = this.lessonsByBook[bookId] ?? [];
+    if (!ls.length) return 0;
+    return Math.round(ls.reduce((a, l) => a + this.lessonPercent(l, bookId), 0) / ls.length);
   }
-  resetProgress() {
+  /** The most recently studied, unfinished section of a book. */
+  resumePoint(bookId: string): { lesson: Lesson; section: Section } | null {
+    let best: { lesson: Lesson; section: Section; t: number } | null = null;
+    for (const lesson of this.lessonsByBook[bookId] ?? [])
+      for (const section of lesson.sections) {
+        const p = this.progress[this.key(section.id, bookId)];
+        if (p && !p.done && (!best || p.updated > best.t)) best = { lesson, section, t: p.updated };
+      }
+    return best;
+  }
+  async resetProgress() {
     this.progress = {};
-    this.saveProgress();
-  }
-
-  private saveProgress() {
-    localStorage.setItem(LS_PROGRESS, JSON.stringify(this.progress));
-    this.queueSync();
+    this.dirtySections.clear();
+    if (!usesLocalContent) await api.resetProgress().catch(() => (this.syncState = 'offline'));
   }
 
   // ===== settings =====
-  savePrefs() {
-    localStorage.setItem(LS_PREFS, JSON.stringify(this.prefs));
-    applyTheme(this.theme);
+  private applyPrefsTheme() {
+    const t = this.theme;
+    applyTheme(t);
+    try {
+      localStorage.setItem(LS_THEME, JSON.stringify(t));
+    } catch {
+      /* storage full or disabled: the theme still applies for this visit */
+    }
+  }
+  private prefsChanged() {
+    this.applyPrefsTheme();
+    this.dirtyPrefs = true;
     this.queueSync();
   }
   setPref<K extends keyof Prefs>(key: K, value: Prefs[K]) {
     this.prefs = { ...this.prefs, [key]: value };
-    this.savePrefs();
+    this.prefsChanged();
     if (key === 'showEval' || key === 'engineDepth') this.onPositionChanged();
   }
   useTheme(id: string) {
     this.setPref('themeId', id);
   }
   upsertTheme(t: Theme) {
-    const list = this.prefs.customThemes.filter((x) => x.id !== t.id);
-    const i = this.prefs.customThemes.findIndex((x) => x.id === t.id);
-    if (i >= 0) list.splice(i, 0, t);
+    const list = [...this.prefs.customThemes];
+    const i = list.findIndex((x) => x.id === t.id);
+    if (i >= 0) list[i] = t;
     else list.push(t);
     this.prefs = { ...this.prefs, customThemes: list };
-    this.savePrefs();
+    this.prefsChanged();
   }
   deleteTheme(id: string) {
     this.prefs = {
@@ -547,7 +607,7 @@ class AppState {
       customThemes: this.prefs.customThemes.filter((t) => t.id !== id),
       themeId: this.prefs.themeId === id ? PRESETS[0].id : this.prefs.themeId,
     };
-    this.savePrefs();
+    this.prefsChanged();
   }
   importThemes(json: string): string | null {
     try {
@@ -560,57 +620,40 @@ class AppState {
     }
   }
 
-  // ===== sync with Supabase =====
-  private queueSync() {
-    if (!supabase || !this.session) return;
+  // ===== sync =====
+  private queueSync(delay = 1200) {
+    if (usesLocalContent) return;
     clearTimeout(this.syncTimer);
-    this.syncTimer = setTimeout(() => void this.pushRemote(), 1200);
+    this.syncTimer = setTimeout(() => void this.flush(), delay);
   }
 
-  private async pushRemote() {
-    if (!supabase || !this.session) return;
-    this.syncState = 'syncing';
-    const user_id = this.session.user.id;
-    const progressRows = Object.entries(this.progress).map(([section_id, data]) => ({
-      user_id,
-      section_id,
-      lesson_id: this.lessons.find((l) => l.sections.some((s) => s.id === section_id))?.id ?? 'unknown',
-      data,
-      updated_at: new Date(data.updated || Date.now()).toISOString(),
-    }));
-    const [a, b] = await Promise.all([
-      supabase.from('settings').upsert({ user_id, data: this.prefs, updated_at: new Date().toISOString() }),
-      progressRows.length ? supabase.from('progress').upsert(progressRows) : Promise.resolve({ error: null }),
-    ]);
-    this.syncState = a.error || b.error ? 'error' : 'synced';
-  }
-
-  private async pullRemote() {
-    if (!supabase || !this.session) return;
-    this.syncState = 'syncing';
-    const [s, p] = await Promise.all([
-      supabase.from('settings').select('data').maybeSingle(),
-      supabase.from('progress').select('section_id, data'),
-    ]);
-    if (s.error || p.error) {
-      this.syncState = 'error';
-      return;
+  /** Sends only what changed: preferences if edited, and the touched sections. */
+  async flush(keepalive = false) {
+    if (usesLocalContent || this.locked) return;
+    if (!this.dirtyPrefs && !this.dirtySections.size) return;
+    clearTimeout(this.syncTimer);
+    const prefs = this.dirtyPrefs ? $state.snapshot(this.prefs) : null;
+    const sections = [...this.dirtySections];
+    const progress = sections.length ? Object.fromEntries(sections.map((k) => [k, $state.snapshot(this.progress[k])])) : null;
+    this.dirtyPrefs = false;
+    this.dirtySections.clear();
+    this.syncState = 'saving';
+    try {
+      await api.saveState(prefs, progress, keepalive);
+      this.syncState = 'saved';
+      this.retryDelay = 2000;
+    } catch (e) {
+      if (e instanceof api.LockedError) {
+        this.relock();
+        return;
+      }
+      // Keep the changes in memory and try again shortly.
+      if (prefs) this.dirtyPrefs = true;
+      sections.forEach((k) => this.dirtySections.add(k));
+      this.syncState = 'offline';
+      this.queueSync(this.retryDelay);
+      this.retryDelay = Math.min(this.retryDelay * 2, 60000);
     }
-    if (s.data?.data) {
-      this.prefs = { ...DEFAULT_PREFS, ...this.prefs, ...(s.data.data as Partial<Prefs>) };
-      localStorage.setItem(LS_PREFS, JSON.stringify(this.prefs));
-      applyTheme(this.theme);
-    }
-    const merged = { ...this.progress };
-    for (const row of p.data ?? []) {
-      const remote = row.data as SectionProgress;
-      const local = merged[row.section_id];
-      if (!local || (remote.updated ?? 0) > (local.updated ?? 0)) merged[row.section_id] = remote;
-    }
-    this.progress = merged;
-    localStorage.setItem(LS_PROGRESS, JSON.stringify(merged));
-    this.syncState = 'synced';
-    this.queueSync();
   }
 }
 

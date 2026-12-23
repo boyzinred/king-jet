@@ -13,7 +13,6 @@
     "seed": "node scripts/seed.mjs"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.121.0",
     "chess.js": "^1.4.0",
     "chessground": "^9.2.1",
     "stockfish": "^19.0.2"

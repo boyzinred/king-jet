@@ -18,16 +18,17 @@
 </script>
 
 <nav class="sidebar" class:open>
-  <a class="brand" href="#/" onclick={() => (open = false)}>
+  <a class="back" href="#/" onclick={() => (open = false)}>← Library</a>
+  <a class="brand" href="#/b/{app.book?.id}" onclick={() => (open = false)}>
     <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
     <span>
-      <strong>King Jet</strong>
-      <small>{app.outline?.title ?? 'Chess book companion'}</small>
+      <strong>{app.book?.title}</strong>
+      <small>{app.book?.authors}</small>
     </span>
   </a>
 
   <div class="tree">
-    {#each app.outline?.parts ?? [] as part}
+    {#each app.book?.parts ?? [] as part}
       <p class="part">{part.title}</p>
       {#each part.lessons as ol}
         {@const lesson = app.lessons.find((l) => l.id === ol.id)}
@@ -48,7 +49,7 @@
                 {@const sp = app.sectionPercent(s.id)}
                 <li>
                   <a
-                    href="#/l/{lesson.id}/{s.id}"
+                    href="#/b/{app.book?.id}/{lesson.id}/{s.id}"
                     class:active={app.view === 'study' && app.sectionId === s.id}
                     onclick={() => (open = false)}
                   >
@@ -73,14 +74,13 @@
   </div>
 
   <div class="foot">
-    <a class="btn ghost small" class:active={app.view === 'settings'} href="#/settings" onclick={() => (open = false)}>⚙︎ Settings</a>
-    {#if !usesLocalContent && app.session}
-      <span class="sync" title="Progress and settings sync">
-        {app.syncState === 'synced' ? '☁︎ synced' : app.syncState === 'syncing' ? '☁︎ syncing…' : app.syncState === 'error' ? '⚠︎ sync error' : '☁︎ local'}
+    {#if usesLocalContent}
+      <span class="sync">local content · not synced</span>
+    {:else}
+      <span class="sync" title="Progress and settings are saved to the cloud">
+        {app.syncState === 'saving' ? '☁︎ saving…' : app.syncState === 'offline' ? '⚠︎ offline — will retry' : '☁︎ saved'}
       </span>
-      <button class="btn ghost small" onclick={() => app.signOut()}>Sign out</button>
-    {:else if usesLocalContent}
-      <span class="sync">local content</span>
+      <button class="btn ghost small" onclick={() => app.lockSite()} title="Lock this device">🔒 Lock</button>
     {/if}
   </div>
 </nav>
@@ -97,17 +97,29 @@
     background: var(--panel);
     border-right: 1px solid var(--border);
   }
+  .back {
+    display: block;
+    padding: 1rem 1.25rem 0;
+    font-size: 0.85em;
+    color: var(--muted);
+    text-decoration: none;
+    font-weight: 500;
+  }
+  .back:hover {
+    color: var(--text);
+  }
   .brand {
     display: flex;
     gap: 0.7rem;
     align-items: center;
-    padding: 1.25rem 1.25rem 1rem;
+    padding: 0.6rem 1.25rem 1rem;
     text-decoration: none;
   }
   .brand strong {
     display: block;
     font-family: var(--font-heading);
-    font-size: 1.25em;
+    font-size: 1.08em;
+    line-height: 1.2;
   }
   .brand small {
     display: block;
@@ -279,7 +291,6 @@
     font-size: 0.78em;
     color: var(--muted);
     flex: 1;
-    text-align: right;
   }
   @media (max-width: 900px) {
     .sidebar {

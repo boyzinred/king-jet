@@ -2,31 +2,23 @@
   import { app } from '../lib/app.svelte.ts';
   import { BRUSHES } from '../lib/theme.ts';
 
-  const resume = $derived.by(() => {
-    // The most recently touched section that isn't finished.
-    let best: { lessonId: string; sectionId: string; title: string; updated: number } | null = null;
-    for (const { lesson, section } of app.sectionList) {
-      const p = app.progress[section.id];
-      if (p && !p.done && (!best || p.updated > best.updated))
-        best = { lessonId: lesson.id, sectionId: section.id, title: `${lesson.title} · ${section.title}`, updated: p.updated };
-    }
-    return best;
-  });
+  const book = $derived(app.book);
+  const resume = $derived(book ? app.resumePoint(book.id) : null);
   const first = $derived(app.sectionList[0]);
 </script>
 
 <div class="home">
+  <nav class="crumbs"><a href="#/">Library</a> <span>›</span> <span>{book?.title}</span></nav>
   <header class="hero">
-    <p class="eyebrow">{app.outline?.authors}</p>
-    <h1>{app.outline?.title}</h1>
+    <p class="eyebrow">{book?.authors}</p>
+    <h1>{book?.title}</h1>
     <p class="lead">A study companion: every game from the book on an interactive board, with the book's ideas drawn on it, questions to answer move by move, and an engine for "what if?"</p>
     <div class="row">
       {#if resume}
-        <a class="btn primary" href="#/l/{resume.lessonId}/{resume.sectionId}">Continue · {resume.title}</a>
+        <a class="btn primary" href="#/b/{book?.id}/{resume.lesson.id}/{resume.section.id}">Continue · {resume.lesson.title} · {resume.section.title}</a>
       {:else if first}
-        <a class="btn primary" href="#/l/{first.lesson.id}/{first.section.id}">Start Lesson 1</a>
+        <a class="btn primary" href="#/b/{book?.id}/{first.lesson.id}/{first.section.id}">Start Lesson {first.lesson.number}</a>
       {/if}
-      <a class="btn" href="#/settings">Customize the look</a>
     </div>
   </header>
 
@@ -54,13 +46,13 @@
     </ul>
   </section>
 
-  {#each app.outline?.parts ?? [] as part}
+  {#each book?.parts ?? [] as part}
     <h2 class="part">{part.title}</h2>
     <div class="lessons">
       {#each part.lessons as ol}
         {@const lesson = app.lessons.find((l) => l.id === ol.id)}
         {#if lesson}
-          <a class="lesson card" href="#/l/{lesson.id}/{lesson.sections[0].id}">
+          <a class="lesson card" href="#/b/{book?.id}/{lesson.id}/{lesson.sections[0].id}">
             <div class="top">
               <span class="n">{ol.number}</span>
               <span class="pct">{app.lessonPercent(lesson)}%</span>
@@ -88,6 +80,20 @@
     max-width: 1100px;
     margin: 0 auto;
     padding: 2.5rem 1.75rem 4rem;
+  }
+  .crumbs {
+    font-size: 0.88em;
+    color: var(--muted);
+    margin-bottom: 0.9rem;
+    display: flex;
+    gap: 0.45rem;
+  }
+  .crumbs a {
+    text-decoration: none;
+    font-weight: 500;
+  }
+  .crumbs a:hover {
+    color: var(--text);
   }
   .hero {
     padding: 2.25rem;

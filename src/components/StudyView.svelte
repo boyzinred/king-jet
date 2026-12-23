@@ -44,7 +44,13 @@
   const atEnd = $derived(!!node && !mainChild(node));
 
   function onKey(e: KeyboardEvent) {
-    if (app.view !== 'study' || (e.target as HTMLElement)?.closest('input, textarea, select')) return;
+    if (app.view !== 'study' || app.settingsOpen || (e.target as HTMLElement)?.closest('input, textarea, select')) return;
+    const nav = ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
+    // In "Your move" the keyboard can't step through moves, so answers can't be peeked.
+    if (nav.includes(e.key) && app.mode === 'play') {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'ArrowRight') { app.forward(); e.preventDefault(); }
     else if (e.key === 'ArrowLeft') { app.back(); e.preventDefault(); }
     else if (e.key === 'ArrowUp' || e.key === 'Home') { app.toStart(); e.preventDefault(); }
@@ -84,10 +90,10 @@
         </div>
       </div>
       <div class="controls">
-        <button class="btn icon ghost" title="Start (↑)" onclick={() => app.toStart()} disabled={app.mode === 'explore'}>⏮</button>
-        <button class="btn icon" title="Back (←)" onclick={() => app.back()}>◀</button>
-        <button class="btn icon primary" title="Forward (→)" onclick={() => app.forward()} disabled={app.mode === 'explore' || !next}>▶</button>
-        <button class="btn icon ghost" title="End (↓)" onclick={() => app.toEnd()} disabled={app.mode === 'explore'}>⏭</button>
+        <button class="btn icon ghost" title="Start (↑)" onclick={() => app.toStart()} disabled={!app.canNavigate}>⏮</button>
+        <button class="btn icon" title={app.mode === 'explore' ? 'Undo' : 'Back (←)'} onclick={() => app.back()} disabled={app.mode === 'play'}>◀</button>
+        <button class="btn icon primary" title="Forward (→)" onclick={() => app.forward()} disabled={!app.canNavigate || !next}>▶</button>
+        <button class="btn icon ghost" title="End (↓)" onclick={() => app.toEnd()} disabled={!app.canNavigate}>⏭</button>
         <span class="sep"></span>
         <button class="btn icon ghost" title="Flip board (f)" onclick={() => (app.flipped = !app.flipped)}>⇅</button>
       </div>
@@ -189,13 +195,18 @@
               <button class="btn" class:primary={app.quiz?.reveal} onclick={() => app.showAnswer()}>Show me</button>
             </div>
           </section>
-        {:else if app.mode === 'play' && next && !node.staticPos}
-          <p class="hint-line muted">
-            {#if next.san}Press ▶ to see {next.fen.split(' ')[1] === 'w' ? 'Black' : 'White'} play <span class="san">{next.label}</span>{next.step.quiz ? '' : ''}.{:else}Press ▶ to continue.{/if}
-          </p>
+        {:else if app.mode === 'play'}
+          <section class="continue">
+            {#if next}
+              <button class="btn primary" onclick={() => app.continuePlay()}>
+                Continue ▸ {#if next.san}<span class="san">{next.label}</span>{/if}
+              </button>
+            {/if}
+            <button class="btn small ghost" onclick={() => app.restartPlay()}>↺ Start over</button>
+          </section>
         {/if}
 
-        {#if alternatives.length}
+        {#if alternatives.length && app.mode === 'watch'}
           <section class="alts">
             <p class="muted small">The book also looks at:</p>
             <div class="row">
@@ -217,7 +228,7 @@
       <section class="card moves">
         <MoveLine start={app.root && (app.root.step.text ? app.root : mainChild(app.root))} current={app.nodeId} onpick={(n) => app.goTo(n)} />
       </section>
-      <p class="keys muted">← → step · ↑ ↓ start/end · f flip · 1 2 3 modes</p>
+      <p class="keys muted">{app.mode === 'play' ? 'Your move: use Continue to go on · f flip · 1 2 3 modes' : '← → step · ↑ ↓ start/end · f flip · 1 2 3 modes'}</p>
     </aside>
   </div>
 {/if}
@@ -278,6 +289,9 @@
     letter-spacing: 0.04em;
     text-transform: uppercase;
     color: var(--muted);
+  }
+  .head {
+    padding-right: 3rem;
   }
   .head h2 {
     font-size: 1.6em;
@@ -375,9 +389,14 @@
     margin: 0 0 0.35rem;
     font-size: 0.85em;
   }
-  .hint-line {
-    margin: 0;
-    font-size: 0.92em;
+  .continue {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .continue .san {
+    opacity: 0.85;
   }
   .done {
     display: flex;

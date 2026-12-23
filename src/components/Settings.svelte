@@ -129,7 +129,7 @@
 <div class="settings">
   <header>
     <h1>Settings</h1>
-    <p class="muted">Make King Jet look the way you like. Changes apply instantly{app.session ? ' and sync to your account' : ''}.</p>
+    <p class="muted">Make King Jet look the way you like. Changes apply instantly and are saved to the cloud, so every device matches.</p>
   </header>
 
   <div class="layout">
@@ -325,12 +325,12 @@
         <div class="import">
           {#if confirmReset}
             <span>Erase all progress?</span>
-            <button class="btn small danger" onclick={() => { app.resetProgress(); confirmReset = false; }}>Yes, reset</button>
+            <button class="btn small danger" onclick={async () => { await app.resetProgress(); confirmReset = false; }}>Yes, reset</button>
             <button class="btn small ghost" onclick={() => (confirmReset = false)}>Cancel</button>
           {:else}
             <button class="btn small" onclick={() => (confirmReset = true)}>Reset study progress</button>
           {/if}
-          {#if app.session}<span class="muted small grow-right">Signed in as {app.session.user.email}</span>{/if}
+          <button class="btn small ghost grow-right" onclick={() => app.lockSite()}>🔒 Lock this device</button>
         </div>
       </section>
     </div>
@@ -362,7 +362,7 @@
   .settings {
     max-width: 1280px;
     margin: 0 auto;
-    padding: 2rem 1.75rem 4rem;
+    padding: 2rem 1.75rem 3rem;
   }
   header {
     margin-bottom: 1.25rem;
@@ -693,7 +693,7 @@
   }
   .preview {
     position: sticky;
-    top: 1.25rem;
+    top: 0;
   }
   .eyebrow {
     margin: 0 0 0.6rem;
