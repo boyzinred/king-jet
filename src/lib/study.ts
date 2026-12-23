@@ -19,6 +19,8 @@ export interface Node {
   depth: number;
   /** Title of the side line this node starts, if any. */
   lineTitle?: string;
+  /** Whether this side line was authored "before" (alternative to main move) or "after" (continuation). */
+  lineFrom?: 'before' | 'after';
   check: boolean;
   /** Static diagram positions cannot be played from. */
   staticPos: boolean;
@@ -111,13 +113,13 @@ function play(fen: string, san: string, where: string) {
   }
 }
 
-function compileSteps(steps: Step[], from: Node, depth: number, where: string, main: boolean, title?: string) {
+function compileSteps(steps: Step[], from: Node, depth: number, where: string, main: boolean, title?: string, lineFrom?: 'before' | 'after') {
   let current = from;
   let first = true;
   steps.forEach((step, i) => {
     const at = `${where} step ${i + 1}${step.san ? ` (${step.san})` : ''}`;
     for (const line of step.lines ?? []) {
-      if (line.from === 'before') compileSteps(line.steps, current, depth + 1, `${at} › ${line.title}`, false, line.title);
+      if (line.from === 'before') compileSteps(line.steps, current, depth + 1, `${at} › ${line.title}`, false, line.title, 'before');
     }
     let node: Node;
     if (step.fen) {
@@ -134,12 +136,15 @@ function compileSteps(steps: Step[], from: Node, depth: number, where: string, m
       node = base(current, current.fen, step, depth, current.staticPos);
       node.lastMove = current.lastMove;
     }
-    if (first && !main) node.lineTitle = title;
+    if (first && !main) {
+      node.lineTitle = title;
+      node.lineFrom = lineFrom;
+    }
     first = false;
     current.children.push(node);
     current = node;
     for (const line of step.lines ?? []) {
-      if (line.from === 'after') compileSteps(line.steps, current, depth + 1, `${at} › ${line.title}`, false, line.title);
+      if (line.from === 'after') compileSteps(line.steps, current, depth + 1, `${at} › ${line.title}`, false, line.title, 'after');
     }
   });
 }

@@ -30,6 +30,7 @@ export interface Prefs {
   autoReply: boolean;
   boardSize: number;
   showArrowsInExplore: boolean;
+  showSideLines: boolean;
 }
 
 export const DEFAULT_PREFS: Prefs = {
@@ -44,6 +45,7 @@ export const DEFAULT_PREFS: Prefs = {
   autoReply: true,
   boardSize: 100,
   showArrowsInExplore: true,
+  showSideLines: true,
 };
 
 export interface SectionProgress {
@@ -84,12 +86,15 @@ class AppState {
   // ----- study -----
   nodeId = $state('root');
   mode = $state<Mode>('watch');
+  playFurthest = $state(0);
   flipped = $state(false);
   quiz = $state<{ nodeId: string; tries: number; hints: number; message: string; tone: 'info' | 'good' | 'bad'; reveal: boolean } | null>(null);
   revealed = new SvelteSet<string>();
   explore = $state<{ base: string; moves: ExploreMove[]; thinking: boolean } | null>(null);
   evaluation = $state<Evaluation | null>(null);
   wrongFlash = $state<{ fen: string; lastMove: [string, string] } | null>(null);
+  moveBadge = $state<{ square: string; kind: 'right' | 'wrong' } | null>(null);
+  private feedbackTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ----- settings & progress (server-backed) -----
   prefs = $state<Prefs>({ ...DEFAULT_PREFS });
@@ -160,12 +165,20 @@ class AppState {
     if (this.mode === 'play' && this.awaitingUserMove) return this.userColor === 'w' ? 'white' : 'black';
     return null;
   }
+  /** Index of the current node along the main line (-1 if in a side line). */
+  get playIndex(): number {
+    if (!this.root || !this.node) return -1;
+    return mainline(this.root).indexOf(this.node);
+  }
+  /** True in Your-move mode when the reader has stepped back before their current position. */
+  get isPlaySteppedBack(): boolean {
+    return this.mode === 'play' && this.playIndex >= 0 && this.playIndex < this.playFurthest;
+  }
   /** In Your-move mode: is the next book move one the reader should find? */
   get awaitingUserMove(): boolean {
     const n = this.node, next = this.next;
-    if (!n || !next?.san || n.staticPos || this.wrongFlash) return false;
-    if (n.fen.split(' ')[1] !== this.userColor) return false;
-    return !!next.step.quiz || this.prefs.quizEveryMove;
+    if (!n || !next?.san || n.staticPos || this.wrongFlash || this.isPlaySteppedBack) return false;
+    return n.fen.split(' ')[1] === this.userColor;
   }
   get path(): Node[] {
     const n = this.node;
@@ -298,14 +311,16 @@ class AppState {
     this.lessonId = lessonId;
     this.sectionId = sectionId;
     this.quiz = null;
-    this.wrongFlash = null;
+    this.clearFeedback();
     this.explore = null;
     if (this.mode === 'explore') this.mode = 'watch';
     this.flipped = false;
     // Resume where you left off in this section.
     const at = this.progress[this.key(sectionId)]?.at ?? 0;
     const line = this.root ? mainline(this.root) : [];
-    this.nodeId = line[Math.min(at, line.length - 1)]?.id ?? 'root';
+    const idx = Math.min(at, Math.max(0, line.length - 1));
+    this.nodeId = line[idx]?.id ?? 'root';
+    this.playFurthest = idx;
     if (push) this.go(`#/b/${this.bookId}/${lessonId}/${sectionId}`);
     this.onPositionChanged();
   }
@@ -317,16 +332,54 @@ class AppState {
     if (this.mode === 'play' && !this.path.includes(node)) return;
     this.jump(node);
   }
+  private clearFeedback() {
+    clearTimeout(this.feedbackTimer);
+    this.feedbackTimer = undefined;
+    this.wrongFlash = null;
+    this.moveBadge = null;
+  }
   private jump(node: Node) {
     this.nodeId = node.id;
     this.quiz = null;
-    this.wrongFlash = null;
+    this.clearFeedback();
+    if (this.mode === 'explore') {
+      this.explore = { base: node.fen, moves: [], thinking: false };
+    }
     this.onPositionChanged();
   }
   get canNavigate(): boolean {
     return this.mode === 'watch';
   }
+  get canBack(): boolean {
+    if (this.mode === 'explore') return (this.explore?.moves.length ?? 0) > 0 || !!this.node?.parent;
+    if (this.mode === 'play') return !!this.node?.parent;
+    return !!this.node?.parent || !!this.quiz;
+  }
+  get canForward(): boolean {
+    if (this.mode === 'watch' || this.mode === 'explore') return !!this.next;
+    if (this.mode === 'play') return this.isPlaySteppedBack && !!this.next;
+    return false;
+  }
+  get canToStart(): boolean {
+    if (this.mode === 'explore') return !!this.node?.parent || (this.explore?.moves.length ?? 0) > 0;
+    return (this.mode === 'watch' || this.mode === 'play') && !!this.node?.parent;
+  }
+  get canToEnd(): boolean {
+    if (this.mode === 'watch' || this.mode === 'explore') return !!this.next;
+    if (this.mode === 'play') return this.isPlaySteppedBack;
+    return false;
+  }
   forward() {
+    if (this.mode === 'play') {
+      if (!this.isPlaySteppedBack) return;
+      const next = this.next;
+      if (next) this.jump(next);
+      return;
+    }
+    if (this.mode === 'explore') {
+      if (this.next) this.jump(this.next);
+      return;
+    }
     if (!this.canNavigate) return;
     const next = this.next;
     if (!next) return;
@@ -340,7 +393,12 @@ class AppState {
   }
   back() {
     if (this.mode === 'explore') {
-      this.exploreUndo(1);
+      if ((this.explore?.moves.length ?? 0) > 0) this.exploreUndo(1);
+      else if (this.node?.parent) this.jump(this.node.parent);
+      return;
+    }
+    if (this.mode === 'play') {
+      if (this.node?.parent) this.jump(this.node.parent);
       return;
     }
     if (!this.canNavigate) return;
@@ -351,22 +409,44 @@ class AppState {
     if (this.node?.parent) this.jump(this.node.parent);
   }
   toStart() {
-    if (this.canNavigate && this.root) this.jump(this.root);
+    if (this.mode === 'explore') {
+      if (this.root && (this.node !== this.root || (this.explore?.moves.length ?? 0) > 0)) this.jump(this.root);
+      return;
+    }
+    if ((this.canNavigate || this.mode === 'play') && this.root && this.node !== this.root) this.jump(this.root);
   }
   toEnd() {
-    if (!this.canNavigate || !this.root) return;
+    if (this.mode === 'play') {
+      if (!this.root || !this.isPlaySteppedBack) return;
+      const target = mainline(this.root)[this.playFurthest];
+      if (target) this.jump(target);
+      return;
+    }
+    if ((!this.canNavigate && this.mode !== 'explore') || !this.root) return;
     let n = this.node ?? this.root;
     for (let c = mainChild(n); c; c = mainChild(c)) n = c;
     this.jump(n);
   }
+  private advancePlay(target: Node) {
+    if (this.root) {
+      const idx = mainline(this.root).indexOf(target);
+      if (idx > this.playFurthest) this.playFurthest = idx;
+    }
+    this.jump(target);
+  }
   /** Your-move mode: play the next move that isn't yours to find. */
   continuePlay() {
     if (this.mode !== 'play' || this.awaitingUserMove) return;
+    if (this.isPlaySteppedBack) {
+      this.toEnd();
+      return;
+    }
     const next = this.next;
-    if (next) this.jump(next);
+    if (next) this.advancePlay(next);
   }
   /** Your-move mode: start the section over from the beginning. */
   restartPlay() {
+    this.playFurthest = 0;
     if (this.root) this.jump(this.root);
   }
   nextSection() {
@@ -385,13 +465,20 @@ class AppState {
   setMode(mode: Mode) {
     if (mode === this.mode) return;
     this.quiz = null;
-    this.wrongFlash = null;
+    this.clearFeedback();
     if (mode === 'explore') {
       const n = this.node;
       if (!n || n.staticPos) return;
       this.explore = { base: n.fen, moves: [], thinking: false };
     } else {
       this.explore = null;
+    }
+    if (mode === 'play' && this.root) {
+      const line = mainline(this.root);
+      let n = this.node;
+      while (n && line.indexOf(n) < 0) n = n.parent ?? undefined;
+      if (n && n !== this.node) this.nodeId = n.id;
+      this.playFurthest = Math.max(0, n ? line.indexOf(n) : 0);
     }
     this.mode = mode;
     this.onPositionChanged();
@@ -424,8 +511,19 @@ class AppState {
     const prev = this.quiz?.nodeId === next.id ? this.quiz : { nodeId: next.id, tries: 0, hints: 0, message: '', tone: 'info' as const, reveal: false };
     if (accepted.includes(strip(san))) {
       this.markSolved(next);
-      this.jump(next);
+      this.advancePlay(next);
       this.quiz = { ...prev, nodeId: next.id, message: prev.tries === 0 ? 'Correct — that’s the book move!' : 'Got it!', tone: 'good' };
+      this.moveBadge = { square: lastMove[1], kind: 'right' };
+      const solvedId = next.id;
+      this.feedbackTimer = setTimeout(() => {
+        this.moveBadge = null;
+        this.feedbackTimer = undefined;
+        if (this.mode !== 'play' || this.node?.id !== solvedId) return;
+        const reply = this.next;
+        if (reply?.san && this.node.fen.split(' ')[1] !== this.userColor) {
+          this.advancePlay(reply);
+        }
+      }, 750);
       return;
     }
     const side = n.children.find((c) => c.san && strip(c.san) === strip(san));
@@ -435,17 +533,21 @@ class AppState {
     const hintIdx = Math.min(tries, hints.length);
     const message = feedback ?? (hintIdx > 0 && hints[hintIdx - 1] ? `Not quite. Hint: ${hints[hintIdx - 1]}` : 'Not quite — try another move.');
     this.quiz = { nodeId: next.id, tries, hints: hintIdx, message, tone: 'bad', reveal: tries >= 2 };
+    this.clearFeedback();
     this.wrongFlash = { fen: fenAfter, lastMove };
-    setTimeout(() => {
+    this.moveBadge = { square: lastMove[1], kind: 'wrong' };
+    this.feedbackTimer = setTimeout(() => {
       this.wrongFlash = null;
-    }, 900);
+      this.moveBadge = null;
+      this.feedbackTimer = undefined;
+    }, 750);
   }
 
   showAnswer() {
     const next = this.next;
     if (!next) return;
     this.revealed.add(next.id);
-    this.jump(next);
+    this.advancePlay(next);
     this.quiz = { nodeId: next.id, tries: 0, hints: 0, message: `The book move was ${next.label}.`, tone: 'info', reveal: false };
   }
   showHint() {

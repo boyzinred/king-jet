@@ -1,10 +1,11 @@
 <script lang="ts">
   import { app } from '../lib/app.svelte.ts';
   import { sideLines, mainChild, type Node } from '../lib/study.ts';
+  import { SvelteSet } from 'svelte/reactivity';
   import { md } from '../lib/md.ts';
   import { describeEval } from '../lib/engine.ts';
-  import { Chess } from 'chess.js';
-  import Board from './Board.svelte';
+  import { Chess, type Square } from 'chess.js';
+  import Board, { type GhostMove } from './Board.svelte';
   import EvalBar from './EvalBar.svelte';
   import MoveLine from './MoveLine.svelte';
   import Review from './Review.svelte';
@@ -20,8 +21,117 @@
     while (n && !n.lineTitle) n = n.parent;
     return n;
   });
-  const alternatives = $derived(node ? sideLines(node) : []);
+  const alternatives = $derived.by(() => {
+    if (!node) return [];
+    const before =
+      node.parent && mainChild(node.parent) === node
+        ? sideLines(node.parent).filter((s) => s.lineFrom === 'before')
+        : [];
+    const after = sideLines(node).filter((s) => s.lineFrom === 'after');
+    return [...before, ...after];
+  });
   const showShapes = $derived(app.mode !== 'explore' || (app.explore?.moves.length ?? 0) === 0);
+
+  const SIDE_TINTS = ['var(--accent)', 'var(--hl-sky)', 'var(--hl-peach)', 'var(--hl-mint)', 'var(--hl-butter)'];
+  const ROLE_MAP: Record<string, GhostMove['role']> = {
+    p: 'pawn',
+    n: 'knight',
+    b: 'bishop',
+    r: 'rook',
+    q: 'queen',
+    k: 'king',
+  };
+  let hoveredLineId = $state<string | null>(null);
+  const hiddenLineIds = new SvelteSet<string>();
+  $effect(() => {
+    void app.nodeId;
+    hoveredLineId = null;
+    hiddenLineIds.clear();
+  });
+
+  function isLineVisible(id: string): boolean {
+    return app.prefs.showSideLines && !hiddenLineIds.has(id);
+  }
+
+  const anyGhostOn = $derived(app.prefs.showSideLines && alternatives.some((a) => !hiddenLineIds.has(a.id)));
+  const allGhostsOn = $derived(app.prefs.showSideLines && alternatives.every((a) => !hiddenLineIds.has(a.id)));
+
+  function toggleAllGhosts() {
+    if (anyGhostOn) {
+      app.setPref('showSideLines', false);
+    } else {
+      hiddenLineIds.clear();
+      app.setPref('showSideLines', true);
+    }
+  }
+
+  function toggleLineGhost(id: string) {
+    if (!app.prefs.showSideLines) {
+      hiddenLineIds.clear();
+      for (const alt of alternatives) {
+        if (alt.id !== id) hiddenLineIds.add(alt.id);
+      }
+      app.setPref('showSideLines', true);
+      return;
+    }
+    if (hiddenLineIds.has(id)) {
+      hiddenLineIds.delete(id);
+    } else {
+      hiddenLineIds.add(id);
+    }
+  }
+
+  const ghostMoves = $derived.by((): GhostMove[] => {
+    if ((app.mode !== 'watch' && app.mode !== 'play') || !app.prefs.showSideLines || !alternatives.length || app.wrongFlash) {
+      return [];
+    }
+    const activeId = hoveredLineId && isLineVisible(hoveredLineId) ? hoveredLineId : null;
+    const out: GhostMove[] = [];
+    alternatives.forEach((alt, i) => {
+      if (!isLineVisible(alt.id)) return;
+      const tint = SIDE_TINTS[i % SIDE_TINTS.length];
+      const isDim = !!activeId && alt.id !== activeId;
+      // When hovering an enabled side line, also preview its follow-up moves (up to 3 plies).
+      const chain: Node[] = [];
+      if (activeId === alt.id) {
+        for (let cur: Node | undefined = alt; cur && chain.length < 3; cur = mainChild(cur)) {
+          if (cur.lastMove) chain.push(cur);
+        }
+      } else if (alt.lastMove) {
+        chain.push(alt);
+      }
+      chain.forEach((stepNode, stepIdx) => {
+        if (!stepNode.lastMove) return;
+        const [from, to] = stepNode.lastMove;
+        let piece;
+        try {
+          piece = new Chess(stepNode.fen).get(to as Square);
+        } catch {
+          return;
+        }
+        if (!piece) return;
+        const role = ROLE_MAP[piece.type];
+        if (!role) return;
+        const tag =
+          activeId === alt.id && chain.length > 1
+            ? String(stepIdx + 1)
+            : alternatives.length > 1
+              ? String(i + 1)
+              : undefined;
+        out.push({
+          id: `${alt.id}-${stepNode.id}`,
+          from,
+          to,
+          role,
+          color: piece.color === 'w' ? 'white' : 'black',
+          tint,
+          tag,
+          dim: isDim,
+        });
+      });
+    });
+    return out;
+  });
 
   // Engine suggestion arrow in explore mode.
   const engineArrow = $derived.by(() => {
@@ -40,18 +150,38 @@
     }
   });
   const sideToMove = $derived(app.boardFen.split(' ')[1] === 'w' ? 'White' : 'Black');
+  let boardHeight = $state(0);
+  let stepEl = $state<HTMLElement | undefined>(undefined);
+  $effect(() => {
+    void app.nodeId;
+    if (stepEl) stepEl.scrollTop = 0;
+  });
+  const playableSide = $derived(app.userColor === 'w' ? 'White' : 'Black');
+  const opponentSide = $derived(app.userColor === 'w' ? 'Black' : 'White');
+  const moveLineStart = $derived(app.root && (app.root.step.text ? app.root : mainChild(app.root)));
+  const mainNodes = $derived.by(() => {
+    const out: Node[] = [];
+    for (let n = moveLineStart; n; n = mainChild(n)) out.push(n);
+    return out;
+  });
+  const mainPos = $derived(mainNodes.findIndex((n) => n.id === app.nodeId));
   const isLastSection = $derived(app.sectionList.at(-1)?.section.id === app.sectionId);
   const atEnd = $derived(!!node && !mainChild(node));
+  const playTurnLabel = $derived.by(() => {
+    if (app.isPlaySteppedBack) return 'Reviewing';
+    if (playPrompt) return 'Your turn';
+    if (atEnd) return 'Done';
+    if (!next) return '';
+    return sideToMove === opponentSide ? `${opponentSide}’s move` : 'Book move';
+  });
 
   function onKey(e: KeyboardEvent) {
     if (app.view !== 'study' || app.settingsOpen || (e.target as HTMLElement)?.closest('input, textarea, select')) return;
-    const nav = ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
-    // In "Your move" the keyboard can't step through moves, so answers can't be peeked.
-    if (nav.includes(e.key) && app.mode === 'play') {
+    if (e.key === 'Enter' && app.mode === 'play' && !app.awaitingUserMove && (app.isPlaySteppedBack || next)) {
+      app.continuePlay();
       e.preventDefault();
-      return;
     }
-    if (e.key === 'ArrowRight') { app.forward(); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { app.forward(); e.preventDefault(); }
     else if (e.key === 'ArrowLeft') { app.back(); e.preventDefault(); }
     else if (e.key === 'ArrowUp' || e.key === 'Home') { app.toStart(); e.preventDefault(); }
     else if (e.key === 'ArrowDown' || e.key === 'End') { app.toEnd(); e.preventDefault(); }
@@ -69,7 +199,7 @@
 {:else if section && node}
   <div class="study">
     <div class="board-col">
-      <div class="board-wrap" style="--board-size: {app.prefs.boardSize}">
+      <div class="board-wrap" style="--board-size: {app.prefs.boardSize}" bind:clientHeight={boardHeight}>
         {#if app.prefs.showEval || app.mode === 'explore'}
           <EvalBar evaluation={node.staticPos && app.mode !== 'explore' ? null : app.evaluation} orientation={app.orientation} />
         {/if}
@@ -80,20 +210,22 @@
             lastMove={app.boardLastMove}
             shapes={showShapes && !app.wrongFlash ? (node.step.shapes ?? []) : []}
             extraArrows={engineArrow}
+            ghosts={ghostMoves}
             movable={app.movableColor}
             check={app.mode === 'explore' ? false : node.check}
             theme={app.theme}
             coords={app.prefs.coords}
             animation={app.prefs.animation}
+            badge={app.moveBadge}
             onmove={(f, t) => app.onBoardMove(f, t)}
           />
         </div>
       </div>
       <div class="controls">
-        <button class="btn icon ghost" title="Start (↑)" onclick={() => app.toStart()} disabled={!app.canNavigate}>⏮</button>
-        <button class="btn icon" title={app.mode === 'explore' ? 'Undo' : 'Back (←)'} onclick={() => app.back()} disabled={app.mode === 'play'}>◀</button>
-        <button class="btn icon primary" title="Forward (→)" onclick={() => app.forward()} disabled={!app.canNavigate || !next}>▶</button>
-        <button class="btn icon ghost" title="End (↓)" onclick={() => app.toEnd()} disabled={!app.canNavigate}>⏭</button>
+        <button class="btn icon ghost" title="Start (↑)" onclick={() => app.toStart()} disabled={!app.canToStart}>⏮</button>
+        <button class="btn icon" title={app.mode === 'explore' && (app.explore?.moves.length ?? 0) > 0 ? 'Undo (←)' : 'Back (←)'} onclick={() => app.back()} disabled={!app.canBack}>◀</button>
+        <button class="btn icon primary" title="Forward (→)" onclick={() => app.forward()} disabled={!app.canForward}>▶</button>
+        <button class="btn icon ghost" title={app.mode === 'play' ? 'Current position (↓)' : 'End (↓)'} onclick={() => app.toEnd()} disabled={!app.canToEnd}>⏭</button>
         <span class="sep"></span>
         <button class="btn icon ghost" title="Flip board (f)" onclick={() => (app.flipped = !app.flipped)}>⇅</button>
       </div>
@@ -109,7 +241,7 @@
       {/if}
     </div>
 
-    <aside class="panel">
+    <aside class="panel" style={boardHeight ? `--board-h: ${boardHeight}px` : ''}>
       <header class="head">
         <p class="eyebrow">Lesson {lesson?.number} · {lesson?.title}</p>
         <h2>{section.title}</h2>
@@ -121,9 +253,31 @@
         <button class:active={app.mode === 'explore'} onclick={() => app.setMode('explore')} disabled={node.staticPos} title="Play your own moves against the engine (3)">What if?</button>
       </div>
 
-      <section class="card moves">
-        <MoveLine start={app.root && (app.root.step.text ? app.root : mainChild(app.root))} current={app.nodeId} onpick={(n) => app.goTo(n)} />
-      </section>
+      {#if app.mode === 'play'}
+        <section class="card play-status" aria-label="Your move status">
+          <div class="play-side">
+            <span
+              class="side-dot"
+              style="background: {app.userColor === 'w' ? app.theme.pieces.light : app.theme.pieces.dark}; border-color: {app.userColor === 'w' ? app.theme.pieces.lightStroke : app.theme.pieces.darkStroke}"
+              aria-hidden="true"
+            ></span>
+            <span>Playing as <strong>{playableSide}</strong></span>
+            {#if playTurnLabel}
+              <span class="chip" class:active-turn={playPrompt}>{playTurnLabel}</span>
+            {/if}
+          </div>
+          {#if mainNodes.length}
+            <div class="progress">
+              <span>{mainPos >= 0 ? `Step ${mainPos + 1} of ${mainNodes.length}` : `${mainNodes.length} steps`}</span>
+              <span class="bar"><span style="width: {((mainPos + 1) / mainNodes.length) * 100}%"></span></span>
+            </div>
+          {/if}
+        </section>
+      {:else}
+        <section class="card moves">
+          <MoveLine start={moveLineStart} current={app.nodeId} onpick={(n) => app.goTo(n)} />
+        </section>
+      {/if}
 
       {#if app.mode === 'explore' && app.explore}
         <section class="card explore">
@@ -152,7 +306,7 @@
           </div>
         {/if}
 
-        <section class="card step">
+        <section class="card step" bind:this={stepEl}>
           {#if section.intro && node.id === 'root'}<p class="intro">{@html md(section.intro)}</p>{/if}
           <div class="step-head">
             <h3>{node.label || (node.id === 'root' ? 'Start' : node.step.fen ? 'Diagram' : 'Note')}</h3>
@@ -201,21 +355,72 @@
           </section>
         {:else if app.mode === 'play'}
           <section class="continue">
-            {#if next}
+            {#if app.isPlaySteppedBack}
+              <button class="btn primary" onclick={() => app.toEnd()}>Back to current ▸</button>
+            {:else if next}
               <button class="btn primary" onclick={() => app.continuePlay()}>
-                Continue ▸ {#if next.san}<span class="san">{next.label}</span>{/if}
+                {node.id === 'root' ? 'Start ▸' : 'Continue ▸'}
               </button>
             {/if}
-            <button class="btn small ghost" onclick={() => app.restartPlay()}>↺ Start over</button>
+            {#if node.id !== 'root' || app.playFurthest > 0}
+              <button class="btn small ghost" onclick={() => app.restartPlay()}>↺ Start over</button>
+            {/if}
           </section>
         {/if}
 
-        {#if alternatives.length && app.mode === 'watch'}
+        {#if alternatives.length && (app.mode === 'watch' || app.mode === 'play')}
           <section class="alts">
-            <p class="muted small">The book also looks at:</p>
+            <div class="alts-head">
+              <p class="muted small">
+                {alternatives.length === 1 ? 'Side line' : `Side lines (${alternatives.length})`}
+              </p>
+              <button
+                class="btn small ghost ghost-toggle"
+                class:on={anyGhostOn}
+                onclick={toggleAllGhosts}
+                title="Turn all side-line ghosts on or off"
+              >
+                <span class="ghost-dot" aria-hidden="true"></span>
+                {#if alternatives.length === 1}
+                  Ghost {anyGhostOn ? 'on' : 'off'}
+                {:else}
+                  {allGhostsOn ? 'All on' : anyGhostOn ? 'Some on' : 'All off'}
+                {/if}
+              </button>
+            </div>
             <div class="row">
-              {#each alternatives as alt (alt.id)}
-                <button class="btn small" onclick={() => app.goTo(alt)}>{alt.lineTitle}</button>
+              {#each alternatives as alt, i (alt.id)}
+                {@const on = isLineVisible(alt.id)}
+                <div
+                  class="alt-item"
+                  class:off={!on}
+                  onmouseenter={() => (hoveredLineId = alt.id)}
+                  onmouseleave={() => (hoveredLineId = null)}
+                >
+                  <button
+                    class="alt-eye"
+                    class:on
+                    onclick={() => toggleLineGhost(alt.id)}
+                    aria-pressed={on}
+                    title={on ? `Hide ghost for ${alt.lineTitle}` : `Show ghost for ${alt.lineTitle}`}
+                  >
+                    {#if alternatives.length > 1}
+                      <span class="alt-num" style="background: {on ? SIDE_TINTS[i % SIDE_TINTS.length] : 'var(--border)'}">{i + 1}</span>
+                    {:else}
+                      <span class="alt-dot" style="background: {on ? SIDE_TINTS[0] : 'var(--border)'}"></span>
+                    {/if}
+                  </button>
+                  <button
+                    class="alt-label"
+                    onclick={() => {
+                      if (app.mode === 'watch') app.goTo(alt);
+                      else toggleLineGhost(alt.id);
+                    }}
+                    title={app.mode === 'watch' ? `Step into ${alt.lineTitle}` : on ? `Hide ghost for ${alt.lineTitle}` : `Show ghost for ${alt.lineTitle}`}
+                  >
+                    {alt.lineTitle}
+                  </button>
+                </div>
               {/each}
             </div>
           </section>
@@ -229,7 +434,7 @@
         {/if}
       {/if}
 
-      <p class="keys muted">{app.mode === 'play' ? 'Your move: use Continue to go on · f flip · 1 2 3 modes' : '← → step · ↑ ↓ start/end · f flip · 1 2 3 modes'}</p>
+      <p class="keys muted">{app.mode === 'play' ? 'Enter continue · ← → review played moves · f flip · 1 2 3 modes' : '← → step · ↑ ↓ start/end · f flip · 1 2 3 modes'}</p>
     </aside>
   </div>
 {/if}
@@ -282,6 +487,24 @@
     flex-direction: column;
     gap: 0.9rem;
     min-width: 0;
+    height: var(--board-h, auto);
+  }
+  .step {
+    flex: 1 1 0;
+    min-height: 120px;
+    overflow-y: auto;
+  }
+  .head,
+  .modes,
+  .play-status,
+  .question,
+  .continue,
+  .alts,
+  .done,
+  .line-banner,
+  .explore,
+  .keys {
+    flex-shrink: 0;
   }
   .eyebrow {
     margin: 0 0 0.2rem;
@@ -386,9 +609,92 @@
     background: color-mix(in srgb, var(--accent) 12%, var(--panel));
     font-size: 0.92em;
   }
+  .alts-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.35rem;
+  }
   .alts .small {
-    margin: 0 0 0.35rem;
+    margin: 0;
     font-size: 0.85em;
+  }
+  .ghost-toggle {
+    font-size: 0.78em;
+    padding: 0.18em 0.55em;
+    color: var(--muted);
+    border-radius: 999px;
+  }
+  .ghost-toggle.on {
+    color: var(--text);
+    background: var(--panel-alt);
+  }
+  .ghost-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    border: 1.5px dashed var(--muted);
+    display: inline-block;
+  }
+  .ghost-toggle.on .ghost-dot {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .alt-item {
+    display: inline-flex;
+    align-items: center;
+    background: var(--panel-alt);
+    border-radius: var(--radius-sm);
+    font-size: 0.88em;
+    font-weight: 500;
+    overflow: hidden;
+    transition: opacity 0.15s ease, background-color 0.15s ease;
+  }
+  .alt-item.off {
+    opacity: 0.55;
+  }
+  .alt-eye,
+  .alt-label {
+    border: none;
+    background: transparent;
+    color: inherit;
+    display: inline-flex;
+    align-items: center;
+    padding: 0.3em 0.5em;
+  }
+  .alt-eye {
+    padding-right: 0.35em;
+  }
+  .alt-label {
+    padding-left: 0.15em;
+    padding-right: 0.7em;
+    text-align: left;
+  }
+  .alt-eye:hover,
+  .alt-label:hover {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+  }
+  .alt-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 17px;
+    height: 17px;
+    padding: 0 4px;
+    border-radius: 999px;
+    color: #ffffff;
+    font-size: 0.75em;
+    font-weight: 700;
+    flex-shrink: 0;
+    transition: background-color 0.15s;
+  }
+  .alt-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    transition: background-color 0.15s;
   }
   .continue {
     display: flex;
@@ -410,8 +716,57 @@
     font-weight: 500;
   }
   .moves {
-    max-height: 340px;
+    max-height: min(340px, 38%);
     overflow: auto;
+    flex-shrink: 0;
+  }
+  .play-status {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    padding: 0.85rem 1.1rem;
+  }
+  .play-side {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.94em;
+  }
+  .play-side .chip {
+    margin-left: auto;
+  }
+  .play-side .chip.active-turn {
+    background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .side-dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 2px solid;
+    flex-shrink: 0;
+  }
+  .play-status .progress {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-size: 0.78em;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .play-status .bar {
+    flex: 1;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--panel-alt);
+    overflow: hidden;
+  }
+  .play-status .bar > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.2s;
   }
   .explore h3 {
     margin-bottom: 0.3rem;
@@ -458,6 +813,17 @@
     }
     .board-wrap {
       width: min(100%, 640px);
+    }
+    .panel {
+      height: auto;
+    }
+    .step {
+      flex: none;
+      min-height: 0;
+      overflow-y: visible;
+    }
+    .moves {
+      max-height: 340px;
     }
   }
 </style>

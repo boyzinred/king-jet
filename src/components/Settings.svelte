@@ -286,8 +286,6 @@
         <h2>Study preferences</h2>
         <label class="pref"><span><strong>Beginner notes</strong><small>Plain-language explanations under the book's text.</small></span>
           <input type="checkbox" checked={app.prefs.showNotes} onchange={(e) => app.setPref('showNotes', e.currentTarget.checked)} /></label>
-        <label class="pref"><span><strong>Quiz me on every move</strong><small>In “Your move”, find all of your side's moves, not just the book's questions.</small></span>
-          <input type="checkbox" checked={app.prefs.quizEveryMove} onchange={(e) => app.setPref('quizEveryMove', e.currentTarget.checked)} /></label>
         <label class="pref"><span><strong>Evaluation bar</strong><small>Shows who's better according to the engine.</small></span>
           <input type="checkbox" checked={app.prefs.showEval} onchange={(e) => app.setPref('showEval', e.currentTarget.checked)} /></label>
         <label class="pref"><span><strong>Engine strength</strong><small>Search depth {app.prefs.engineDepth}. Higher is stronger but slower.</small></span>

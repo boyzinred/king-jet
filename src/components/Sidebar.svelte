@@ -80,7 +80,6 @@
       <span class="sync" title="Progress and settings are saved to the cloud">
         {app.syncState === 'saving' ? '☁︎ saving…' : app.syncState === 'offline' ? '⚠︎ offline — will retry' : '☁︎ saved'}
       </span>
-      <button class="btn ghost small" onclick={() => app.lockSite()} title="Lock this device">🔒 Lock</button>
     {/if}
   </div>
 </nav>
