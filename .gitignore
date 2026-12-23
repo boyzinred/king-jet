@@ -6,3 +6,6 @@ dist/
 supabase/.temp/
 # Book content is copyrighted: it lives only locally and in Supabase (behind login)
 content/
+.vercel
+.env*
+!.env.example
