@@ -16,24 +16,45 @@
     return out;
   });
 
-  function chipLabel(n: Node): string {
+  const pos = $derived(nodes.findIndex((n) => n.id === current));
+
+  function chipLabel(n: Node, i: number): string {
     if (n.label) return n.label;
-    if (n.step.fen) return '◇';
-    return '¶';
+    if (n.step.fen) return `◇ ${i + 1}`;
+    return String(i + 1);
+  }
+
+  function excerpt(n: Node): string {
+    const t = (n.step.text ?? n.step.note ?? n.step.rule ?? '').replace(/\s+/g, ' ').trim();
+    return t.length > 90 ? t.slice(0, 88).trimEnd() + '…' : t;
+  }
+
+  function chipTitle(n: Node, i: number): string {
+    if (n.label) return n.step.quiz ? 'Question in the book' : '';
+    const kind = n.step.fen ? 'Diagram' : 'Notes';
+    const ex = excerpt(n);
+    return `Step ${i + 1} · ${kind}${ex ? ` — ${ex}` : ''}`;
   }
 </script>
 
+{#if depth === 0 && nodes.length}
+  <div class="progress">
+    <span>{pos >= 0 ? `Step ${pos + 1} of ${nodes.length}` : `${nodes.length} steps`}</span>
+    <span class="bar"><span style="width: {((pos + 1) / nodes.length) * 100}%"></span></span>
+  </div>
+{/if}
 <div class="line" class:nested={depth > 0}>
-  {#each nodes as n (n.id)}
+  {#each nodes as n, i (n.id)}
     <button
       class="mv"
       class:active={n.id === current}
       class:text={!n.label}
       class:quiz={!!n.step.quiz}
-      title={n.label ? (n.step.quiz ? 'Question in the book' : '') : n.step.fen ? 'Diagram' : 'Notes'}
+      class:done={pos >= 0 && i < pos}
+      title={chipTitle(n, i)}
       onclick={() => onpick(n)}
     >
-      {chipLabel(n)}
+      {chipLabel(n, i)}
     </button>
     {#if n.parent && mainChild(n.parent) === n}
       {#each sideLines(n.parent) as side (side.id)}
@@ -69,7 +90,34 @@
   }
   .mv.text {
     color: var(--muted);
-    padding: 0.18em 0.35em;
+    min-width: 1.9em;
+    padding: 0.18em 0.45em;
+    background: color-mix(in srgb, var(--panel-alt) 70%, transparent);
+  }
+  .mv.text.done {
+    color: var(--text);
+  }
+  .progress {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-bottom: 0.5rem;
+    font-size: 0.78em;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .bar {
+    flex: 1;
+    height: 4px;
+    border-radius: 2px;
+    background: var(--panel-alt);
+    overflow: hidden;
+  }
+  .bar > span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.2s;
   }
   .mv.quiz::after {
     content: '';

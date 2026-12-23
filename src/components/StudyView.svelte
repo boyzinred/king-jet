@@ -113,7 +113,6 @@
       <header class="head">
         <p class="eyebrow">Lesson {lesson?.number} · {lesson?.title}</p>
         <h2>{section.title}</h2>
-        {#if section.intro && node.id === 'root'}<p class="intro">{@html md(section.intro)}</p>{/if}
       </header>
 
       <div class="segmented modes" role="tablist">
@@ -121,6 +120,10 @@
         <button class:active={app.mode === 'play'} onclick={() => app.setMode('play')} title="Find the book's moves yourself (2)">Your move</button>
         <button class:active={app.mode === 'explore'} onclick={() => app.setMode('explore')} disabled={node.staticPos} title="Play your own moves against the engine (3)">What if?</button>
       </div>
+
+      <section class="card moves">
+        <MoveLine start={app.root && (app.root.step.text ? app.root : mainChild(app.root))} current={app.nodeId} onpick={(n) => app.goTo(n)} />
+      </section>
 
       {#if app.mode === 'explore' && app.explore}
         <section class="card explore">
@@ -150,6 +153,7 @@
         {/if}
 
         <section class="card step">
+          {#if section.intro && node.id === 'root'}<p class="intro">{@html md(section.intro)}</p>{/if}
           <div class="step-head">
             <h3>{node.label || (node.id === 'root' ? 'Start' : node.step.fen ? 'Diagram' : 'Note')}</h3>
             <div class="chips">
@@ -225,9 +229,6 @@
         {/if}
       {/if}
 
-      <section class="card moves">
-        <MoveLine start={app.root && (app.root.step.text ? app.root : mainChild(app.root))} current={app.nodeId} onpick={(n) => app.goTo(n)} />
-      </section>
       <p class="keys muted">{app.mode === 'play' ? 'Your move: use Continue to go on · f flip · 1 2 3 modes' : '← → step · ↑ ↓ start/end · f flip · 1 2 3 modes'}</p>
     </aside>
   </div>
@@ -297,7 +298,7 @@
     font-size: 1.6em;
   }
   .intro {
-    margin: 0.5rem 0 0;
+    margin: 0 0 0.75rem;
     color: var(--muted);
   }
   .modes {
