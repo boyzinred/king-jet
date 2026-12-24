@@ -43,7 +43,7 @@ VITE_LOCAL_CONTENT=1 npm run dev  # or read content/ directly, no password, no s
 
 ## Database
 
-`supabase/migrations/` creates the `king_jet` schema. The schema must be listed under **Exposed schemas** in the project's Data API settings. Set or change the site password with:
+`supabase/migrations/` creates the `king_jet` schema. The schema must be listed under **Exposed schemas** in the project's Data API settings. Set or change the site password (or the isolated dev/admin password using `'admin_password_hash'`) with:
 
 ```sql
 insert into king_jet.config (key, value)
