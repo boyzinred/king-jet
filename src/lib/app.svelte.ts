@@ -515,10 +515,11 @@ class AppState {
       this.quiz = { ...prev, nodeId: next.id, message: prev.tries === 0 ? 'Correct — that’s the book move!' : 'Got it!', tone: 'good' };
       this.moveBadge = { square: lastMove[1], kind: 'right' };
       const solvedId = next.id;
+      const hasNote = !!(next.step.text || next.step.rule || (next.step.note && this.prefs.showNotes));
       this.feedbackTimer = setTimeout(() => {
         this.moveBadge = null;
         this.feedbackTimer = undefined;
-        if (this.mode !== 'play' || this.node?.id !== solvedId) return;
+        if (hasNote || this.mode !== 'play' || this.node?.id !== solvedId) return;
         const reply = this.next;
         if (reply?.san && this.node.fen.split(' ')[1] !== this.userColor) {
           this.advancePlay(reply);
