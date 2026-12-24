@@ -27,8 +27,14 @@
       node.parent && mainChild(node.parent) === node
         ? sideLines(node.parent).filter((s) => s.lineFrom === 'before')
         : [];
-    const after = sideLines(node).filter((s) => s.lineFrom === 'after');
-    return [...before, ...after];
+    const after = playPrompt ? [] : sideLines(node).filter((s) => s.lineFrom === 'after');
+    const all = [...before, ...after];
+    if (!playPrompt) return all;
+    // On the user's turn in Your-move mode, only show alternatives for the opponent's previous move.
+    return all.filter((s) => {
+      const turnBefore = s.parent?.fen.split(' ')[1];
+      return !!turnBefore && turnBefore !== app.userColor;
+    });
   });
   const showShapes = $derived(app.mode !== 'explore' || (app.explore?.moves.length ?? 0) === 0);
 

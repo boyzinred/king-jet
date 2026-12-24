@@ -59,6 +59,7 @@
 
   let el: HTMLDivElement;
   let cg: Api | undefined;
+  let overlayBox = $state<{ w: number; h: number } | null>(null);
 
   function dests(f: string): Dests {
     const map: Dests = new Map();
@@ -123,6 +124,8 @@
     };
   }
 
+  let ro: ResizeObserver | undefined;
+
   onMount(() => {
     cg = Chessground(el, {
       ...config(),
@@ -130,9 +133,24 @@
         move: (from: Key, to: Key) => onmove?.(from, to),
       },
     });
+    const syncOverlay = () => {
+      const container = el.querySelector('cg-container') as HTMLElement | null;
+      if (!container) return;
+      const w = container.offsetWidth;
+      const h = container.offsetHeight;
+      if (w > 0 && h > 0) overlayBox = { w, h };
+    };
+    syncOverlay();
+    ro = new ResizeObserver(syncOverlay);
+    ro.observe(el);
+    const container = el.querySelector('cg-container');
+    if (container) ro.observe(container);
   });
 
-  onDestroy(() => cg?.destroy());
+  onDestroy(() => {
+    ro?.disconnect();
+    cg?.destroy();
+  });
 
   $effect(() => {
     // Re-apply whenever any prop changes.
@@ -204,56 +222,63 @@
 
 <div class="kj-board" class:classic={theme.pieces.set === 'classic'} data-scope={scope}>
   <div class="cg-holder" bind:this={el}></div>
-  {#if ghostItems.length}
-    <svg class="ghost-arrows" viewBox="0 0 800 800" aria-hidden="true">
-      {#each ghostItems as item (item.g.id)}
-        <g style="color: {item.g.tint}; opacity: {item.g.dim ? 0.16 : 0.72}">
-          <line
-            x1={item.fromX}
-            y1={item.fromY}
-            x2={item.tipX}
-            y2={item.tipY}
-            stroke="currentColor"
-            stroke-width="10"
-            stroke-linecap="round"
-            stroke-dasharray="16 12"
-          />
-          <polygon
-            points="0,-13 24,0 0,13"
-            fill="currentColor"
-            transform="translate({item.tipX} {item.tipY}) rotate({item.angle}) translate(-6 0)"
-          />
-        </g>
-      {/each}
-    </svg>
-    {#each ghostItems as item (item.g.id)}
-      <div
-        class="ghost-sq"
-        class:dim={item.g.dim}
-        style="left: {item.left}%; top: {item.top}%; --ghost-tint: {item.g.tint}"
-        aria-hidden="true"
-      >
-        <span class="ghost-ring"></span>
-        <span class="ghost-piece" style="background-image: {pieceImage(theme, item.g.role, item.g.color)}"></span>
-        {#if item.g.tag}
-          <span class="ghost-tag">{item.g.tag}</span>
-        {/if}
-      </div>
-    {/each}
-  {/if}
-  {#if badge && badgePos}
-    <div class="sq-overlay" style="left: {badgePos.left}%; top: {badgePos.top}%;" aria-hidden="true">
-      <span class="move-badge {badge.kind}">
-        {#if badge.kind === 'right'}
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
-          </svg>
-        {:else}
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round">
-            <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
-          </svg>
-        {/if}
-      </span>
+  {#if ghostItems.length || (badge && badgePos)}
+    <div
+      class="board-overlay"
+      style={overlayBox ? `width: ${overlayBox.w}px; height: ${overlayBox.h}px;` : ''}
+      aria-hidden="true"
+    >
+      {#if ghostItems.length}
+        <svg class="ghost-arrows" viewBox="0 0 800 800">
+          {#each ghostItems as item (item.g.id)}
+            <g style="color: {item.g.tint}; opacity: {item.g.dim ? 0.16 : 0.72}">
+              <line
+                x1={item.fromX}
+                y1={item.fromY}
+                x2={item.tipX}
+                y2={item.tipY}
+                stroke="currentColor"
+                stroke-width="10"
+                stroke-linecap="round"
+                stroke-dasharray="16 12"
+              />
+              <polygon
+                points="0,-13 24,0 0,13"
+                fill="currentColor"
+                transform="translate({item.tipX} {item.tipY}) rotate({item.angle}) translate(-6 0)"
+              />
+            </g>
+          {/each}
+        </svg>
+        {#each ghostItems as item (item.g.id)}
+          <div
+            class="ghost-sq"
+            class:dim={item.g.dim}
+            style="left: {item.left}%; top: {item.top}%; --ghost-tint: {item.g.tint}"
+          >
+            <span class="ghost-ring"></span>
+            <span class="ghost-piece" style="background-image: {pieceImage(theme, item.g.role, item.g.color)}"></span>
+            {#if item.g.tag}
+              <span class="ghost-tag">{item.g.tag}</span>
+            {/if}
+          </div>
+        {/each}
+      {/if}
+      {#if badge && badgePos}
+        <div class="sq-overlay" style="left: {badgePos.left}%; top: {badgePos.top}%;">
+          <span class="move-badge {badge.kind}">
+            {#if badge.kind === 'right'}
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+              </svg>
+            {:else}
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.75" stroke-linecap="round">
+                <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
+              </svg>
+            {/if}
+          </span>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>
@@ -268,20 +293,29 @@
     width: 100%;
     height: 100%;
   }
+  .board-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 14;
+  }
   .ghost-arrows {
     position: absolute;
     inset: 0;
     width: 100%;
     height: 100%;
     pointer-events: none;
-    z-index: 14;
+    z-index: 1;
   }
   .ghost-sq {
     position: absolute;
     width: 12.5%;
     height: 12.5%;
     pointer-events: none;
-    z-index: 15;
+    z-index: 2;
     transition: opacity 0.14s ease;
   }
   .ghost-sq.dim {
